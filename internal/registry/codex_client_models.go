@@ -90,6 +90,17 @@ func loadCodexClientModelsFromBytes(data []byte, source string) (bool, error) {
 		return false, fmt.Errorf("%s: %w", source, err)
 	}
 
+	if !hasCodexAstra63ClientEntry(data) {
+		data, err = addCodexAstra63ClientFallback(data)
+		if err != nil {
+			return false, fmt.Errorf("%s: %w", source, err)
+		}
+		responsesLiteMap, thinkingLevelsMap, err = parseAndValidateCodexClientModelsJSON(data)
+		if err != nil {
+			return false, fmt.Errorf("%s: %w", source, err)
+		}
+	}
+
 	cloned := append([]byte(nil), data...)
 	codexClientCatalogStore.mu.Lock()
 	defer codexClientCatalogStore.mu.Unlock()
