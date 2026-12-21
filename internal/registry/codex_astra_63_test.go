@@ -3,6 +3,8 @@ package registry
 import (
 	"slices"
 	"testing"
+
+	"github.com/MoeForge/moego/ojson"
 )
 
 func TestCodexAstra63SurvivesCatalogRefresh(t *testing.T) {
@@ -17,7 +19,13 @@ func TestCodexAstra63SurvivesCatalogRefresh(t *testing.T) {
 		}
 	})
 
-	if _, err := publishCatalogBytes(embeddedModelsJSON); err != nil {
+	catalog := ojson.NewDoc(slices.Clone(embeddedModelsJSON))
+	for _, tier := range []string{"codex-team", "codex-plus", "codex-pro"} {
+		if err := catalog.SetRaw(tier, `[{"id":"other-model"}]`); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := publishCatalogBytes(catalog.Bytes()); err != nil {
 		t.Fatal(err)
 	}
 	for name, models := range map[string][]*ModelInfo{
@@ -31,7 +39,7 @@ func TestCodexAstra63SurvivesCatalogRefresh(t *testing.T) {
 		t.Error("Astra 6.3 unexpectedly added to the free catalog")
 	}
 
-	if _, err := codexCatalogUpdater.publish(embeddedCodexClientModelsJSON); err != nil {
+	if _, err := codexCatalogUpdater.publish(testCodexClientCatalog(t, testCodexClientModel("other-model", 1))); err != nil {
 		t.Fatal(err)
 	}
 	if !hasCodexAstra63ClientEntry(GetCodexClientModelsJSON()) ||

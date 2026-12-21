@@ -393,15 +393,15 @@ func publishCatalogBytes(data []byte) ([]string, error) {
 	if err := addCodexAstra63Fallback(&parsed); err != nil {
 		return nil, err
 	}
-	old := getModels()
+	modelsCatalogStore.mu.Lock()
+	old := modelsCatalogStore.data
 	if len(parsed.Meta) == 0 && old != nil {
 		parsed.Meta = old.Meta
 	}
-	changed := detectChangedProviders(old, &parsed)
-	modelsCatalogStore.mu.Lock()
+	parsed.ApplyCodexEffortUpdates(modelsCatalogStore.codex)
 	modelsCatalogStore.data = &parsed
 	modelsCatalogStore.mu.Unlock()
-	return changed, nil
+	return detectChangedProviders(old, &parsed), nil
 }
 
 func dynamicCatalogFetcherWithSource(embedded []byte, urls *[]string, validate func([]byte) error) func(context.Context, string) ([]byte, string, error) {
@@ -421,7 +421,20 @@ var generalCatalogUpdater = &catalogUpdater{
 var codexCatalogUpdater = &catalogUpdater{
 	fetchWithSource: dynamicCatalogFetcherWithSource(embeddedCodexClientModelsJSON, &codexClientModelsURLs, ValidateCodexClientModelsJSON),
 	publish: func(data []byte) ([]string, error) {
-		_, errLoad := loadCodexClientModelsFromBytes(data, "catalog")
+		if !hasCodexAstra63ClientEntry(data) {
+			if err := ValidateCodexClientModelsJSON(data); err != nil {
+				return nil, err
+			}
+			withFallback, err := addCodexAstra63ClientFallback(data)
+			if err != nil {
+				return nil, err
+			}
+			data = withFallback
+		}
+		changed, errLoad := loadCodexClientModelsFromBytes(data, "catalog")
+		if errLoad == nil && changed {
+			return []string{"codex"}, nil
+		}
 		return nil, errLoad
 	},
 }
