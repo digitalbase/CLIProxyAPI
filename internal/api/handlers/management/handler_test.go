@@ -19,13 +19,15 @@ import (
 )
 
 func TestAuthenticateManagementKey_LocalhostIPBan_BlocksCorrectKeyDuringBan(t *testing.T) {
+	now := time.Date(2026, 12, 22, 12, 0, 0, 0, time.UTC)
 	h := &Handler{
 		cfg:            &config.Config{},
 		failedAttempts: make(map[string]*attemptInfo),
 		envSecret:      "test-secret",
+		nowFunc:        func() time.Time { return now },
 	}
 
-	for i := 0; i < 5; i++ {
+	for i := 0; i < defaultManagementMaxFailures; i++ {
 		allowed, statusCode, errMsg := h.AuthenticateManagementKey("127.0.0.1", true, "wrong-secret")
 		if allowed {
 			t.Fatalf("expected auth to be denied at attempt %d", i+1)
@@ -42,9 +44,93 @@ func TestAuthenticateManagementKey_LocalhostIPBan_BlocksCorrectKeyDuringBan(t *t
 	if statusCode != http.StatusForbidden {
 		t.Fatalf("expected forbidden status while banned, got %d", statusCode)
 	}
-	if !strings.HasPrefix(errMsg, "IP banned due to too many failed attempts. Try again in") {
+	if errMsg != "IP banned due to too many failed attempts. Try again in 1m0s" {
 		t.Fatalf("unexpected banned message: %q", errMsg)
 	}
+
+	// Ban lifts cleanly after defaultManagementBanDuration (1 minute).
+	now = now.Add(defaultManagementBanDuration)
+	if allowed, statusCode, errMsg := h.AuthenticateManagementKey("127.0.0.1", true, "test-secret"); !allowed {
+		t.Fatalf("expected auth to succeed after ban expiry, got status=%d msg=%q", statusCode, errMsg)
+	}
+}
+
+func TestAuthenticateManagementKey_LenientFailureWindowAndConfigOverrides(t *testing.T) {
+	t.Run("failure count resets after idle window", func(t *testing.T) {
+		now := time.Date(2026, 12, 22, 12, 0, 0, 0, time.UTC)
+		limit := 10
+		h := &Handler{
+			cfg: &config.Config{
+				RemoteManagement: config.RemoteManagement{
+					MaxAuthFailures: &limit,
+					AuthBanDuration: "30s",
+				},
+			},
+			failedAttempts: make(map[string]*attemptInfo),
+			envSecret:      "test-secret",
+			nowFunc:        func() time.Time { return now },
+		}
+
+		for i := 0; i < 9; i++ {
+			if allowed, statusCode, _ := h.AuthenticateManagementKey("10.0.0.1", true, "wrong"); allowed || statusCode != http.StatusUnauthorized {
+				t.Fatalf("attempt %d = (%v, %d), want (false, 401)", i+1, allowed, statusCode)
+			}
+		}
+
+		// After the idle window elapses, the counter resets instead of banning on the next failure.
+		now = now.Add(defaultManagementFailureWindow + time.Second)
+		if allowed, statusCode, _ := h.AuthenticateManagementKey("10.0.0.1", true, "wrong"); allowed || statusCode != http.StatusUnauthorized {
+			t.Fatalf("post-window attempt = (%v, %d), want (false, 401)", allowed, statusCode)
+		}
+		if allowed, statusCode, errMsg := h.AuthenticateManagementKey("10.0.0.1", true, "test-secret"); !allowed {
+			t.Fatalf("expected valid key after idle window reset, got status=%d msg=%q", statusCode, errMsg)
+		}
+	})
+
+	t.Run("zero max-auth-failures disables banning", func(t *testing.T) {
+		disabled := 0
+		h := &Handler{
+			cfg: &config.Config{
+				RemoteManagement: config.RemoteManagement{
+					MaxAuthFailures: &disabled,
+				},
+			},
+			failedAttempts: make(map[string]*attemptInfo),
+			envSecret:      "test-secret",
+		}
+
+		for i := 0; i < 100; i++ {
+			if allowed, statusCode, _ := h.AuthenticateManagementKey("10.0.0.2", true, "wrong"); allowed || statusCode != http.StatusUnauthorized {
+				t.Fatalf("attempt %d = (%v, %d), want (false, 401)", i+1, allowed, statusCode)
+			}
+		}
+		if allowed, statusCode, errMsg := h.AuthenticateManagementKey("10.0.0.2", true, "test-secret"); !allowed {
+			t.Fatalf("expected valid key when banning disabled, got status=%d msg=%q", statusCode, errMsg)
+		}
+	})
+
+	t.Run("zero auth-ban-duration disables banning", func(t *testing.T) {
+		limit := 3
+		h := &Handler{
+			cfg: &config.Config{
+				RemoteManagement: config.RemoteManagement{
+					MaxAuthFailures: &limit,
+					AuthBanDuration: "0s",
+				},
+			},
+			failedAttempts: make(map[string]*attemptInfo),
+			envSecret:      "test-secret",
+		}
+
+		for i := 0; i < 10; i++ {
+			if allowed, statusCode, _ := h.AuthenticateManagementKey("10.0.0.3", true, "wrong"); allowed || statusCode != http.StatusUnauthorized {
+				t.Fatalf("attempt %d = (%v, %d), want (false, 401)", i+1, allowed, statusCode)
+			}
+		}
+		if allowed, statusCode, errMsg := h.AuthenticateManagementKey("10.0.0.3", true, "test-secret"); !allowed {
+			t.Fatalf("expected valid key when ban duration is 0s, got status=%d msg=%q", statusCode, errMsg)
+		}
+	})
 }
 
 func TestMiddlewareSetsSupportPluginHeader(t *testing.T) {
@@ -172,10 +258,13 @@ func TestAuthenticateManagementKey_NeverCachesFailuresAndPreservesIPBan(t *testi
 		t.Fatalf("bcrypt.GenerateFromPassword() error = %v", errHash)
 	}
 	var compareCalls atomic.Int64
+	// Configure a small failure threshold here so the bcrypt-cache test stays fast.
+	maxFailures := 5
 	h := &Handler{
 		cfg: &config.Config{
 			RemoteManagement: config.RemoteManagement{
-				SecretKey: string(hash),
+				SecretKey:       string(hash),
+				MaxAuthFailures: &maxFailures,
 			},
 		},
 		failedAttempts: make(map[string]*attemptInfo),

@@ -35,6 +35,14 @@ const attemptCleanupInterval = 1 * time.Hour
 // attemptMaxIdleTime controls how long an IP can be idle before cleanup
 const attemptMaxIdleTime = 2 * time.Hour
 
+// Default management auth lockout policy (lenient for internal deployments;
+// overridable via management.max-auth-failures and management.auth-ban-duration).
+const (
+	defaultManagementMaxFailures   = 50
+	defaultManagementBanDuration   = 1 * time.Minute
+	defaultManagementFailureWindow = 5 * time.Minute
+)
+
 // Handler aggregates config reference, persistence path and helpers.
 type Handler struct {
 	cfg                     *config.Config
@@ -65,6 +73,7 @@ type Handler struct {
 	siwcCommitMu            sync.Mutex
 	v8AuthUploadMu          sync.Mutex
 	pluginLoginSaveMu       sync.Mutex
+	nowFunc                 func() time.Time
 }
 
 type configReloadSnapshot struct {
@@ -388,9 +397,32 @@ func (h *Handler) Middleware() gin.HandlerFunc {
 }
 
 type managementAuthConfig struct {
-	allowRemote bool
-	secretHash  string
-	serverID    string
+	allowRemote     bool
+	secretHash      string
+	serverID        string
+	maxAuthFailures int
+	authBanDuration time.Duration
+}
+
+func resolveManagementBanSettings(rm config.RemoteManagement) (int, time.Duration) {
+	maxFailures := defaultManagementMaxFailures
+	if rm.MaxAuthFailures != nil {
+		maxFailures = *rm.MaxAuthFailures
+	}
+	banDuration := defaultManagementBanDuration
+	if raw := strings.TrimSpace(rm.AuthBanDuration); raw != "" {
+		if parsed, err := time.ParseDuration(raw); err == nil {
+			banDuration = parsed
+		}
+	}
+	return maxFailures, banDuration
+}
+
+func (h *Handler) now() time.Time {
+	if h != nil && h.nowFunc != nil {
+		return h.nowFunc()
+	}
+	return time.Now()
 }
 
 func (h *Handler) managementAuthSnapshot() managementAuthConfig {
@@ -400,12 +432,18 @@ func (h *Handler) managementAuthSnapshot() managementAuthConfig {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	if h.cfg == nil {
-		return managementAuthConfig{}
+		return managementAuthConfig{
+			maxAuthFailures: defaultManagementMaxFailures,
+			authBanDuration: defaultManagementBanDuration,
+		}
 	}
+	maxFailures, banDuration := resolveManagementBanSettings(h.cfg.RemoteManagement)
 	return managementAuthConfig{
-		allowRemote: h.cfg.RemoteManagement.AllowRemote,
-		secretHash:  h.cfg.RemoteManagement.SecretKey,
-		serverID:    h.cfg.ServerID,
+		allowRemote:     h.cfg.RemoteManagement.AllowRemote,
+		secretHash:      h.cfg.RemoteManagement.SecretKey,
+		serverID:        h.cfg.ServerID,
+		maxAuthFailures: maxFailures,
+		authBanDuration: banDuration,
 	}
 }
 
@@ -416,52 +454,64 @@ func (h *Handler) AuthenticateManagementKey(clientIP string, localClient bool, p
 }
 
 func (h *Handler) authenticateManagementKey(cfg managementAuthConfig, clientIP string, localClient bool, provided string) (bool, int, string) {
-	const maxFailures = 5
-	const banDuration = 30 * time.Minute
-
 	if h == nil {
 		return false, http.StatusForbidden, "remote management disabled"
 	}
 	allowRemote := cfg.allowRemote || h.allowRemoteOverride
 	secretHash := cfg.secretHash
 	envSecret := h.envSecret
+	maxFailures := cfg.maxAuthFailures
+	banDuration := cfg.authBanDuration
+	banEnabled := maxFailures > 0 && banDuration > 0
 
-	now := time.Now()
-	h.attemptsMu.Lock()
-	ai := h.failedAttempts[clientIP]
-	if ai != nil && !ai.blockedUntil.IsZero() {
-		if now.Before(ai.blockedUntil) {
-			remaining := ai.blockedUntil.Sub(now).Round(time.Second)
-			h.attemptsMu.Unlock()
-			return false, http.StatusForbidden, fmt.Sprintf("IP banned due to too many failed attempts. Try again in %s", remaining)
+	now := h.now()
+	if banEnabled {
+		h.attemptsMu.Lock()
+		ai := h.failedAttempts[clientIP]
+		if ai != nil && !ai.blockedUntil.IsZero() {
+			if now.Before(ai.blockedUntil) {
+				remaining := ai.blockedUntil.Sub(now).Round(time.Second)
+				h.attemptsMu.Unlock()
+				return false, http.StatusForbidden, fmt.Sprintf("IP banned due to too many failed attempts. Try again in %s", remaining)
+			}
+			// Ban expired, reset state
+			ai.blockedUntil = time.Time{}
+			ai.count = 0
 		}
-		// Ban expired, reset state
-		ai.blockedUntil = time.Time{}
-		ai.count = 0
+		h.attemptsMu.Unlock()
 	}
-	h.attemptsMu.Unlock()
 
 	if !localClient && !allowRemote {
 		return false, http.StatusForbidden, "remote management disabled"
 	}
 
 	fail := func() {
+		if !banEnabled {
+			return
+		}
+		failNow := h.now()
 		h.attemptsMu.Lock()
 		aip := h.failedAttempts[clientIP]
 		if aip == nil {
 			aip = &attemptInfo{}
 			h.failedAttempts[clientIP] = aip
 		}
+		if !aip.lastActivity.IsZero() && failNow.Sub(aip.lastActivity) > defaultManagementFailureWindow {
+			aip.count = 0
+		}
 		aip.count++
-		aip.lastActivity = time.Now()
+		aip.lastActivity = failNow
 		if aip.count >= maxFailures {
-			aip.blockedUntil = time.Now().Add(banDuration)
+			aip.blockedUntil = failNow.Add(banDuration)
 			aip.count = 0
 		}
 		h.attemptsMu.Unlock()
 	}
 
 	reset := func() {
+		if !banEnabled {
+			return
+		}
 		h.attemptsMu.Lock()
 		if ai := h.failedAttempts[clientIP]; ai != nil {
 			ai.count = 0

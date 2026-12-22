@@ -1042,3 +1042,21 @@ func TestV8RoutingSessionAffinityRebindOnModelsRoundTrip(t *testing.T) {
 		t.Fatalf("SessionAffinityRebindOnModels = %#v, want %#v", cfg.Routing.SessionAffinityRebindOnModels, want)
 	}
 }
+
+func TestV8ManagementAuthBanSettingsRoundTrip(t *testing.T) {
+	raw := []byte(`management:
+  allow-remote: true
+  max-auth-failures: 25
+  auth-ban-duration: "30s"
+`)
+	var cfg Config
+	if errUnmarshal := yaml.Unmarshal(raw, &cfg); errUnmarshal != nil {
+		t.Fatalf("yaml.Unmarshal: %v", errUnmarshal)
+	}
+	if cfg.RemoteManagement.MaxAuthFailures == nil || *cfg.RemoteManagement.MaxAuthFailures != 25 {
+		t.Fatalf("MaxAuthFailures = %v, want 25", cfg.RemoteManagement.MaxAuthFailures)
+	}
+	if cfg.RemoteManagement.AuthBanDuration != "30s" {
+		t.Fatalf("AuthBanDuration = %q, want %q", cfg.RemoteManagement.AuthBanDuration, "30s")
+	}
+}

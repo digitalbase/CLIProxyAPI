@@ -837,6 +837,12 @@ type RemoteManagement struct {
 	PanelGitHubRepository string `yaml:"panel-github-repository"`
 	// BaseURL specifies the base URL of the remote management API for TUI client mode (e.g. "https://proxy.example.com").
 	BaseURL string `yaml:"base-url,omitempty" json:"base-url,omitempty"`
+	// MaxAuthFailures sets how many consecutive failed management authentication attempts from
+	// an IP trigger a temporary ban. Nil uses the default (50); values <= 0 disable IP banning.
+	MaxAuthFailures *int `yaml:"max-auth-failures,omitempty" json:"max-auth-failures,omitempty"`
+	// AuthBanDuration sets how long an IP stays banned after reaching MaxAuthFailures (Go duration
+	// string, e.g. "1m", "30s", "0s"). Empty uses the default (1m); <= 0 disables IP banning.
+	AuthBanDuration string `yaml:"auth-ban-duration,omitempty" json:"auth-ban-duration,omitempty"`
 }
 
 // QuotaExceeded defines the behavior when API quota limits are exceeded.
