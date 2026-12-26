@@ -75,3 +75,16 @@ func TestApplyManagerConfigStopsReplacedServiceAffinitySelector(t *testing.T) {
 		t.Fatal("expected replaced selector to be stopped during routing config apply")
 	}
 }
+
+func TestQuotaResetAwareRoutingSelector(t *testing.T) {
+	for _, raw := range []string{"quota-reset-aware", "quota_reset_aware", "quotaresetaware"} {
+		state := normalizedRoutingRuntimeState(&internalconfig.Config{
+			Routing: internalconfig.RoutingConfig{Strategy: raw},
+		})
+		if selector := newRoutingSelector(state); state.strategy != "quota-reset-aware" {
+			t.Fatalf("%q normalized to %q", raw, state.strategy)
+		} else if _, ok := selector.(*coreauth.QuotaResetAwareSelector); !ok {
+			t.Fatalf("%q selected %T, want *auth.QuotaResetAwareSelector", raw, selector)
+		}
+	}
+}
