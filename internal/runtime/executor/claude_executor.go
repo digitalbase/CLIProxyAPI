@@ -23,6 +23,7 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/util"
 	cliproxyauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/modelcatalog/publication"
 	cliproxysession "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/session"
 	sdktranslator "github.com/router-for-me/CLIProxyAPI/v8/sdk/translator"
 	log "github.com/sirupsen/logrus"
@@ -218,7 +219,52 @@ func sanitizeClaudeMessagesForClaudeUpstreamDoc(doc *ojson.Doc, targetModel stri
 	for k := len(droppedMessages) - 1; k >= 0; k-- {
 		_ = doc.Delete(fmt.Sprintf("messages.%d", droppedMessages[k]))
 	}
+	if len(droppedMessages) > 0 {
+		mergeAdjacentClaudeMessagesDoc(doc)
+	}
 	return report, modified
+}
+
+func mergeAdjacentClaudeMessagesDoc(doc *ojson.Doc) {
+	messages := doc.Get("messages")
+	if !messages.IsArray() {
+		return
+	}
+	turns := messages.Array()
+	if len(turns) < 2 {
+		return
+	}
+	hasAdjacent := false
+	for i := 1; i < len(turns); i++ {
+		prevRole := turns[i-1].Get("role").String()
+		curRole := turns[i].Get("role").String()
+		if prevRole == curRole && (curRole == "user" || curRole == "assistant") {
+			hasAdjacent = true
+			break
+		}
+	}
+	if !hasAdjacent {
+		return
+	}
+	out := make([][]byte, 0, len(turns))
+	acc := translatorcommon.NewClaudeMessageAccumulator(len(turns))
+	flushAcc := func() {
+		if items := acc.Messages(); len(items) > 0 {
+			out = append(out, items...)
+			acc = translatorcommon.NewClaudeMessageAccumulator(len(turns))
+		}
+	}
+	for _, turn := range turns {
+		role := turn.Get("role").String()
+		if role == "user" || role == "assistant" {
+			acc.Append([]byte(turn.Raw))
+			continue
+		}
+		flushAcc()
+		out = append(out, []byte(turn.Raw))
+	}
+	flushAcc()
+	_ = doc.SetRawBytes("messages", translatorcommon.JoinRawArray(out))
 }
 
 // Anthropic rejects zero-length text blocks. Other Messages gateways own their
@@ -531,7 +577,7 @@ func (e *ClaudeExecutor) prepareClaudeThreadBetas(ctx context.Context, request *
 		return nil, errBind
 	}
 	if !found {
-		return nil, helps.ClaudeThreadBetaConflictError{}
+		return nil, newClaudeThreadNotFoundError()
 	}
 	// The restored profile must satisfy this final business payload on every path.
 	declared := claudeRequestedBetas(strings.Join(helps.HeaderValuesCaseInsensitive(request.Header, "Anthropic-Beta"), ","), nil)
@@ -624,18 +670,19 @@ func (e *ClaudeExecutor) SupportsNativeToolSearch(auth *cliproxyauth.Auth, upstr
 }
 
 func (e *ClaudeExecutor) supportsNativeToolSearch(toolSearch bool, auth *cliproxyauth.Auth, upstreamModel string) bool {
-	if !toolSearch || helps.ClaudeModelLacksToolSearch(upstreamModel) {
+	if !toolSearch {
 		return false
 	}
-	_, baseURL := claudeCreds(auth)
-	if baseURL = strings.TrimSpace(baseURL); baseURL == "" || isAnthropicUpstreamBase(baseURL) {
-		return true
+	var attrs map[string]string
+	if auth != nil {
+		attrs = auth.Attributes
 	}
-	if auth != nil && auth.Attributes != nil && strings.EqualFold(strings.TrimSpace(auth.Attributes["native_tool_search"]), "true") {
-		return true
+	var configured bool
+	if strings.TrimSpace(attrs["base_url"]) != "" {
+		entry := resolveClaudeKeyConfig(e.cfg, auth)
+		configured = entry != nil && entry.NativeToolSearch
 	}
-	entry := resolveClaudeKeyConfig(e.cfg, auth)
-	return entry != nil && entry.NativeToolSearch
+	return publication.ClaudeNativeToolSearchSupported(attrs, upstreamModel, configured)
 }
 
 // applyNativeToolSearchFallback removes Codex tool_search from a Responses
